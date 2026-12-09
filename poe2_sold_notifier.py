@@ -17,9 +17,11 @@ STATE_FILE = (os.getenv("STATE_FILE") or "").strip() or "poe2_listings_state.jso
 
 # true の場合、自分がオフラインの時だけ通知する（誤通知防止）
 NOTIFY_OFFLINE_ONLY = ((os.getenv("NOTIFY_OFFLINE_ONLY") or "true").strip().lower() == "true")
-# 一度に大量に消えた場合の誤通知ガード閾値
+# オフライン時に一度に大量に消えた場合の誤通知ガード閾値
 MAX_SAFE_REMOVALS = int((os.getenv("MAX_SAFE_REMOVALS") or "15").strip())
-# AUTO 時にスキップしたい旧リーグ名があればカンマ区切りで指定可能
+# 同じガード状態がこの回数（デフォルト3回=約30分）続いたら自動再同期して復帰する
+GUARD_RESYNC_THRESHOLD = int((os.getenv("GUARD_RESYNC_THRESHOLD") or "3").strip())
+# AUTO 時にスキップしたい旧リーグ・イベントリーグ名があればカンマ区切りで指定可能
 IGNORE_LEAGUES = {
     s.strip().lower()
     for s in (os.getenv("IGNORE_LEAGUES") or "").split(",")
@@ -125,6 +127,8 @@ def fetch_items(query_id: str, item_ids: list[str]) -> tuple[dict[str, dict], bo
         url = f"{BASE_URL}/fetch/{ids_param}?query={query_param}"
         data = http_json(url, method="GET")
         for entry in data.get("result", []):
+            if not isinstance(entry, dict) or entry.get("gone"):
+                continue
             item_id = entry.get("id")
             if not item_id:
                 continue
@@ -156,6 +160,27 @@ def fetch_items(query_id: str, item_ids: list[str]) -> tuple[dict[str, dict], bo
     return fetched, is_online
 
 
+def find_still_listed_ids(query_id: str, candidate_ids: list[str]) -> set[str]:
+    """100件上限で押し出されただけの出品を fetch で生存確認して除外する"""
+    still_listed: set[str] = set()
+    for i in range(0, len(candidate_ids), 10):
+        chunk = candidate_ids[i : i + 10]
+        ids_param = ",".join(chunk)
+        query_param = urllib.parse.quote(query_id)
+        url = f"{BASE_URL}/fetch/{ids_param}?query={query_param}"
+        try:
+            data = http_json(url, method="GET")
+        except urllib.error.HTTPError as e:
+            print(f"[WARN] Still-listed check skipped (HTTP {e.code}).")
+            break
+        for entry in data.get("result", []):
+            if isinstance(entry, dict) and entry.get("id") and not entry.get("gone"):
+                still_listed.add(entry["id"])
+        if i + 10 < len(candidate_ids):
+            time.sleep(1.5)
+    return still_listed
+
+
 def post_discord(payload: dict):
     http_json(
         DISCORD_WEBHOOK_URL,
@@ -165,11 +190,11 @@ def post_discord(payload: dict):
     )
 
 
-def send_league_switch_notification(old_league: str, new_league: str, count: int):
+def send_info_notification(title: str, description: str, color: int = 0x5865F2):
     embed = {
-        "title": "🎉 新リーグを検知して自動切り替えしました",
-        "description": f"監視対象リーグを **{old_league}** → **{new_league}** に変更しました。\n現在の出品数: {count} 件",
-        "color": 0x5865F2,
+        "title": title,
+        "description": description,
+        "color": color,
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
     post_discord({"username": "PoE2 Trade Watcher", "embeds": [embed]})
@@ -199,21 +224,47 @@ def send_discord_notification(sold_items: list[dict], league: str):
             time.sleep(1.0)
 
 
-def load_state() -> tuple[str | None, dict[str, dict]] | None:
+def load_state() -> dict | None:
     if not os.path.exists(STATE_FILE):
         return None
     with open(STATE_FILE, "r", encoding="utf-8") as f:
         raw = json.load(f)
     if isinstance(raw, dict) and "items" in raw and isinstance(raw["items"], dict):
-        return raw.get("league"), raw["items"]
+        return {
+            "league": raw.get("league"),
+            "items": raw["items"],
+            "last_online": bool(raw.get("last_online", False)),
+            "guard_streak": int(raw.get("guard_streak", 0)),
+            "warned_over_cap": bool(raw.get("warned_over_cap", False)),
+        }
     if isinstance(raw, dict):
-        return "Standard", raw
+        return {
+            "league": "Standard",
+            "items": raw,
+            "last_online": False,
+            "guard_streak": 0,
+            "warned_over_cap": False,
+        }
     return None
 
 
-def save_state(league: str, items: dict[str, dict]):
+def save_state(
+    league: str,
+    items: dict[str, dict],
+    *,
+    last_online: bool = False,
+    guard_streak: int = 0,
+    warned_over_cap: bool = False,
+):
+    payload = {
+        "league": league,
+        "items": items,
+        "last_online": last_online,
+        "guard_streak": guard_streak,
+        "warned_over_cap": warned_over_cap,
+    }
     with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump({"league": league, "items": items}, f, ensure_ascii=False)
+        json.dump(payload, f, ensure_ascii=False)
 
 
 def main():
@@ -226,71 +277,159 @@ def main():
     time.sleep(0.5)
 
     query_id, current_ids, total_listings = search_my_listings(active_league)
-    if total_listings > len(current_ids):
+    over_cap = total_listings > len(current_ids)
+    if over_cap:
         print(
             f"[WARN] Total listings ({total_listings}) exceeds API search cap ({len(current_ids)}). "
             "Monitoring top priced items first."
         )
 
     current_set = set(current_ids)
-    loaded = load_state()
+    state = load_state()
 
     # 初回実行時
-    if loaded is None:
-        initial_items, _ = fetch_items(query_id, current_ids) if current_ids else ({}, False)
-        save_state(active_league, initial_items)
+    if state is None:
+        initial_items, is_online = fetch_items(query_id, current_ids) if current_ids else ({}, False)
+        save_state(
+            active_league,
+            initial_items,
+            last_online=bool(is_online),
+            guard_streak=0,
+            warned_over_cap=over_cap,
+        )
         print(f"[INIT] Registered {len(initial_items)} listings in {active_league}.")
         return
 
-    prev_league, prev_items = loaded
+    prev_league = state["league"]
+    prev_items = state["items"]
+    prev_last_online = state["last_online"]
+    prev_guard_streak = state["guard_streak"]
+    prev_warned_over_cap = state["warned_over_cap"]
 
     # リーグが切り替わった場合は誤通知せず新リーグで再初期化＋切替通知
     if prev_league is not None and prev_league != active_league:
-        initial_items, _ = fetch_items(query_id, current_ids) if current_ids else ({}, False)
-        save_state(active_league, initial_items)
-        send_league_switch_notification(prev_league, active_league, len(initial_items))
+        initial_items, is_online = fetch_items(query_id, current_ids) if current_ids else ({}, False)
+        save_state(
+            active_league,
+            initial_items,
+            last_online=bool(is_online),
+            guard_streak=0,
+            warned_over_cap=over_cap,
+        )
+        send_info_notification(
+            "🎉 新リーグを検知して自動切り替えしました",
+            f"監視対象リーグを **{prev_league}** → **{active_league}** に変更しました。\n現在の出品数: {len(initial_items)} 件",
+        )
         print(
             f"[SWITCH] League changed {prev_league} -> {active_league}. "
             f"Registered {len(initial_items)} listings."
         )
         return
 
-    # 誤通知ガード1: 前回3件以上あったのに突然0件になった場合（API異常・設定ミス・移行直後等）
-    if len(current_ids) == 0 and len(prev_items) >= 3:
-        print(
-            f"[GUARD] Current listings dropped suddenly from {len(prev_items)} to 0. "
-            "Skipping notification and keeping previous state to prevent false alerts."
+    # 100件超過を初めて検知したら Discord にも1回だけお知らせ
+    warned_over_cap = prev_warned_over_cap
+    if over_cap and not prev_warned_over_cap:
+        send_info_notification(
+            "ℹ️ 出品数が 100 件を超えました",
+            f"現在の出品総数は **{total_listings} 件** です（API の検索上限は 100 件）。\n"
+            "高額上位 100 件を優先監視し、圏外への押し出しは再確認して誤通知を防ぎます。",
+            color=0xFEE75C,
         )
-        return
+        warned_over_cap = True
+    elif not over_cap:
+        warned_over_cap = False
 
     prev_set = set(prev_items.keys())
     removed_ids = list(prev_set - current_set)
     added_ids = list(current_set - prev_set)
 
-    # 誤通知ガード2: 一度に大量（閾値以上かつ50%以上）が消えた場合（API部分返却等の異常）
-    if (
-        len(removed_ids) >= MAX_SAFE_REMOVALS
-        and len(prev_items) > 0
-        and (len(removed_ids) / len(prev_items)) >= 0.5
-    ):
-        print(
-            f"[GUARD] Too many listings disappeared at once ({len(removed_ids)}/{len(prev_items)}). "
-            "Skipping notification and keeping previous state to prevent false alerts."
-        )
-        return
-
+    # 先にオンライン判定を行う（オンライン中の変更は自分の操作とみなしてそのまま更新しデッドロックを防ぐ）
     added_items: dict[str, dict] = {}
     is_online: bool | None = None
     if added_ids:
         time.sleep(1.0)
         added_items, is_online = fetch_items(query_id, added_ids)
-
-    if removed_ids and is_online is None and current_ids:
+    elif current_ids:
         time.sleep(1.0)
         _, is_online = fetch_items(query_id, [current_ids[0]])
+    else:
+        # 出品が0件のときは直前のオンライン状態を引き継ぐ（プレイ中に最後の1〜2件を下げた誤通知を防ぐ）
+        is_online = prev_last_online
 
+    # オンライン中（NOTIFY_OFFLINE_ONLY=true）はガードを掛けず最新状態へそのまま同期
+    if NOTIFY_OFFLINE_ONLY and is_online:
+        new_items = {k: v for k, v in prev_items.items() if k in current_set}
+        new_items.update(added_items)
+        save_state(
+            active_league,
+            new_items,
+            last_online=True,
+            guard_streak=0,
+            warned_over_cap=warned_over_cap,
+        )
+        print(
+            f"[ONLINE] Synced state without notifying. "
+            f"active={len(current_ids)}, total={total_listings}, "
+            f"removed={len(removed_ids)}, added={len(added_ids)}"
+        )
+        return
+
+    # オフライン時のみ誤通知ガードを適用（3回連続=約30分で自動再同期して復帰）
+    is_zero_drop = len(current_ids) == 0 and len(prev_items) >= 3
+    is_mass_drop = (
+        len(removed_ids) >= MAX_SAFE_REMOVALS
+        and len(prev_items) > 0
+        and (len(removed_ids) / len(prev_items)) >= 0.5
+    )
+
+    if is_zero_drop or is_mass_drop:
+        new_streak = prev_guard_streak + 1
+        if new_streak < GUARD_RESYNC_THRESHOLD:
+            if new_streak == 1:
+                send_info_notification(
+                    "⚠️ 出品数が急に大きく減ったため一時保留しています",
+                    f"出品数が **{len(prev_items)} 件 → {len(current_ids)} 件** に急減しました（リーグ: {active_league}）。\n"
+                    f"API の一時的な異常による誤通知を防ぐため通知を保留しています。\n"
+                    f"この状態が {GUARD_RESYNC_THRESHOLD} 回（約 {GUARD_RESYNC_THRESHOLD * 10} 分）続いた場合は最新状態に自動再同期します。",
+                    color=0xED4245,
+                )
+            save_state(
+                active_league,
+                prev_items,
+                last_online=bool(is_online),
+                guard_streak=new_streak,
+                warned_over_cap=warned_over_cap,
+            )
+            print(
+                f"[GUARD] Hold ({new_streak}/{GUARD_RESYNC_THRESHOLD}): "
+                f"prev={len(prev_items)}, current={len(current_ids)}, removed={len(removed_ids)}"
+            )
+            return
+
+        # 閾値回数連続したら本物の変化として再同期（大量スパムはせず1通だけ通知）
+        new_items = {k: v for k, v in prev_items.items() if k in current_set}
+        new_items.update(added_items)
+        save_state(
+            active_league,
+            new_items,
+            last_online=bool(is_online),
+            guard_streak=0,
+            warned_over_cap=warned_over_cap,
+        )
+        send_info_notification(
+            "🔄 出品リストを最新状態に自動再同期しました",
+            f"減少状態が続いたため、**{active_league}** の監視リストを最新状態（**{len(new_items)} 件**）に再同期しました。\n"
+            "ここからの差分は通常どおり通知されます。",
+            color=0x57F287,
+        )
+        print(
+            f"[RESYNC] Guard held {new_streak} times; resynced state to {len(new_items)} listings."
+        )
+        return
+
+    # 値段変更・タブ移動の除外（増えたアイテムと同じ指紋を相殺）
     added_fp_counts = Counter(item.get("fp") or item["name"] for item in added_items.values())
-    sold_items: list[dict] = []
+    candidate_ids: list[str] = []
     relisted_count = 0
 
     for item_id in removed_ids:
@@ -302,29 +441,41 @@ def main():
             added_fp_counts[fp] -= 1
             relisted_count += 1
         else:
-            sold_items.append(item)
+            candidate_ids.append(item_id)
+
+    # 100件上限に当たっている場合は、圏外に押し出されただけの出品を fetch で生存確認して除外
+    pushed_out_count = 0
+    if over_cap and candidate_ids:
+        time.sleep(1.0)
+        still_listed = find_still_listed_ids(query_id, candidate_ids)
+        if still_listed:
+            pushed_out_count = len(still_listed)
+            candidate_ids = [cid for cid in candidate_ids if cid not in still_listed]
+
+    sold_items = [prev_items[cid] for cid in candidate_ids if cid in prev_items]
 
     if sold_items:
-        if NOTIFY_OFFLINE_ONLY and is_online:
-            print(
-                f"[SKIP] Online right now; skipped {len(sold_items)} removal(s) "
-                f"(relisted={relisted_count})."
-            )
-        else:
-            send_discord_notification(sold_items, active_league)
-            print(
-                f"[NOTIFY] Sent {len(sold_items)} sale notification(s) "
-                f"(relisted={relisted_count}, online={bool(is_online)})."
-            )
+        send_discord_notification(sold_items, active_league)
+        print(
+            f"[NOTIFY] Sent {len(sold_items)} sale notification(s) "
+            f"(relisted={relisted_count}, pushed_out={pushed_out_count})."
+        )
     else:
         print(
             f"[OK] No sales in {active_league}. active={len(current_ids)}, "
-            f"total={total_listings}, added={len(added_ids)}, relisted={relisted_count}"
+            f"total={total_listings}, added={len(added_ids)}, "
+            f"relisted={relisted_count}, pushed_out={pushed_out_count}"
         )
 
     new_items = {k: v for k, v in prev_items.items() if k in current_set}
     new_items.update(added_items)
-    save_state(active_league, new_items)
+    save_state(
+        active_league,
+        new_items,
+        last_online=bool(is_online),
+        guard_streak=0,
+        warned_over_cap=warned_over_cap,
+    )
 
 
 if __name__ == "__main__":
