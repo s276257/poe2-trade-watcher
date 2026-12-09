@@ -9,17 +9,20 @@ import urllib.request
 from collections import Counter
 from datetime import datetime, timezone
 
-POE2_ACCOUNT = os.environ["POE2_ACCOUNT"].strip()
-POE2_LEAGUE_CONFIG = os.getenv("POE2_LEAGUE", "AUTO").strip()
-DISCORD_WEBHOOK_URL = os.environ["DISCORD_WEBHOOK_URL"].strip()
-USER_AGENT = os.getenv("POE_USER_AGENT", "poe2-sold-notifier/1.0").strip()
-STATE_FILE = os.getenv("STATE_FILE", "poe2_listings_state.json")
+POE2_ACCOUNT = (os.getenv("POE2_ACCOUNT") or "").strip()
+POE2_LEAGUE_CONFIG = (os.getenv("POE2_LEAGUE") or "").strip() or "AUTO"
+DISCORD_WEBHOOK_URL = (os.getenv("DISCORD_WEBHOOK_URL") or "").strip()
+USER_AGENT = (os.getenv("POE_USER_AGENT") or "").strip() or "poe2-sold-notifier/1.0"
+STATE_FILE = (os.getenv("STATE_FILE") or "").strip() or "poe2_listings_state.json"
+
 # true の場合、自分がオフラインの時だけ通知する（誤通知防止）
-NOTIFY_OFFLINE_ONLY = os.getenv("NOTIFY_OFFLINE_ONLY", "true").lower() == "true"
+NOTIFY_OFFLINE_ONLY = ((os.getenv("NOTIFY_OFFLINE_ONLY") or "true").strip().lower() == "true")
+# 一度に大量に消えた場合の誤通知ガード閾値
+MAX_SAFE_REMOVALS = int((os.getenv("MAX_SAFE_REMOVALS") or "15").strip())
 # AUTO 時にスキップしたい旧リーグ名があればカンマ区切りで指定可能
 IGNORE_LEAGUES = {
     s.strip().lower()
-    for s in os.getenv("IGNORE_LEAGUES", "").split(",")
+    for s in (os.getenv("IGNORE_LEAGUES") or "").split(",")
     if s.strip()
 }
 
@@ -87,9 +90,10 @@ def make_fingerprint(item: dict) -> str:
     return hashlib.sha256(raw).hexdigest()[:16]
 
 
-def search_my_listings(league: str) -> tuple[str, list[str]]:
+def search_my_listings(league: str) -> tuple[str, list[str], int]:
     league_encoded = urllib.parse.quote(league)
     url = f"{BASE_URL}/search/poe2/{league_encoded}"
+    # 最大100件制限に当たっても高額アイテムを優先監視するため高い順(desc)にする
     payload = {
         "query": {
             "status": {"option": "any"},
@@ -102,10 +106,12 @@ def search_my_listings(league: str) -> tuple[str, list[str]]:
                 }
             },
         },
-        "sort": {"price": "asc"},
+        "sort": {"price": "desc"},
     }
     data = http_json(url, method="POST", payload=payload)
-    return data.get("id", ""), data.get("result", [])
+    ids = data.get("result", [])
+    total = int(data.get("total", len(ids)))
+    return data.get("id", ""), ids, total
 
 
 def fetch_items(query_id: str, item_ids: list[str]) -> tuple[dict[str, dict], bool | None]:
@@ -114,7 +120,9 @@ def fetch_items(query_id: str, item_ids: list[str]) -> tuple[dict[str, dict], bo
 
     for i in range(0, len(item_ids), 10):
         chunk = item_ids[i : i + 10]
-        url = f"{BASE_URL}/fetch/{",".join(chunk)}?query={urllib.parse.quote(query_id)}"
+        ids_param = ",".join(chunk)
+        query_param = urllib.parse.quote(query_id)
+        url = f"{BASE_URL}/fetch/{ids_param}?query={query_param}"
         data = http_json(url, method="GET")
         for entry in data.get("result", []):
             item_id = entry.get("id")
@@ -196,7 +204,6 @@ def load_state() -> tuple[str | None, dict[str, dict]] | None:
         return None
     with open(STATE_FILE, "r", encoding="utf-8") as f:
         raw = json.load(f)
-    # 新形式 {"league": ..., "items": {...}} と旧形式 {item_id: {...}} の両対応
     if isinstance(raw, dict) and "items" in raw and isinstance(raw["items"], dict):
         return raw.get("league"), raw["items"]
     if isinstance(raw, dict):
@@ -210,11 +217,21 @@ def save_state(league: str, items: dict[str, dict]):
 
 
 def main():
+    if not POE2_ACCOUNT or not DISCORD_WEBHOOK_URL:
+        print("[ERROR] POE2_ACCOUNT and DISCORD_WEBHOOK_URL must be set.")
+        sys.exit(1)
+
     active_league = resolve_league()
     print(f"[LEAGUE] active={active_league}")
     time.sleep(0.5)
 
-    query_id, current_ids = search_my_listings(active_league)
+    query_id, current_ids, total_listings = search_my_listings(active_league)
+    if total_listings > len(current_ids):
+        print(
+            f"[WARN] Total listings ({total_listings}) exceeds API search cap ({len(current_ids)}). "
+            "Monitoring top priced items first."
+        )
+
     current_set = set(current_ids)
     loaded = load_state()
 
@@ -238,9 +255,29 @@ def main():
         )
         return
 
+    # 誤通知ガード1: 前回3件以上あったのに突然0件になった場合（API異常・設定ミス・移行直後等）
+    if len(current_ids) == 0 and len(prev_items) >= 3:
+        print(
+            f"[GUARD] Current listings dropped suddenly from {len(prev_items)} to 0. "
+            "Skipping notification and keeping previous state to prevent false alerts."
+        )
+        return
+
     prev_set = set(prev_items.keys())
     removed_ids = list(prev_set - current_set)
     added_ids = list(current_set - prev_set)
+
+    # 誤通知ガード2: 一度に大量（閾値以上かつ50%以上）が消えた場合（API部分返却等の異常）
+    if (
+        len(removed_ids) >= MAX_SAFE_REMOVALS
+        and len(prev_items) > 0
+        and (len(removed_ids) / len(prev_items)) >= 0.5
+    ):
+        print(
+            f"[GUARD] Too many listings disappeared at once ({len(removed_ids)}/{len(prev_items)}). "
+            "Skipping notification and keeping previous state to prevent false alerts."
+        )
+        return
 
     added_items: dict[str, dict] = {}
     is_online: bool | None = None
@@ -282,7 +319,7 @@ def main():
     else:
         print(
             f"[OK] No sales in {active_league}. active={len(current_ids)}, "
-            f"added={len(added_ids)}, relisted={relisted_count}"
+            f"total={total_listings}, added={len(added_ids)}, relisted={relisted_count}"
         )
 
     new_items = {k: v for k, v in prev_items.items() if k in current_set}
