@@ -1,0 +1,37 @@
+name: PoE2 Sold Notifier
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Restore previous listings state
+        uses: actions/cache/restore@v4
+        with:
+          path: poe2_listings_state.json
+          key: poe2-state-${{ github.run_id }}
+          restore-keys: |
+            poe2-state-
+
+      - name: Check PoE2 listings
+        env:
+          POE2_ACCOUNT: ${{ secrets.POE2_ACCOUNT }}
+          POE2_LEAGUE: ${{ secrets.POE2_LEAGUE }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          POE_USER_AGENT: ${{ secrets.POE_USER_AGENT }}
+          STATE_FILE: poe2_listings_state.json
+        run: python3 poe2_sold_notifier.py
+
+      - name: Save latest listings state
+        if: success()
+        uses: actions/cache/save@v4
+        with:
+          path: poe2_listings_state.json
+          key: poe2-state-${{ github.run_id }}
