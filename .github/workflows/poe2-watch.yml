@@ -2,8 +2,16 @@ name: PoE2 Sold Notifier
 
 on:
   schedule:
-    - cron: '*/10 * * * *'
+    # 毎時0分の混雑を避けるため7分起点で10分おきに実行
+    - cron: '7-59/10 * * * *'
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: poe2-trade-watcher
+  cancel-in-progress: false
 
 jobs:
   check:
@@ -11,6 +19,11 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
 
       - name: Restore previous listings state
         uses: actions/cache/restore@v4
